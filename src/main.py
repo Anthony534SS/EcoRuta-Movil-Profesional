@@ -84,7 +84,21 @@ def main(page: ft.Page):
     page.padding = 0
     page.spacing = 0
     page.bgcolor = FONDO
-    page.theme = ft.Theme(color_scheme_seed=VERDE, use_material3=True)
+    page.theme = ft.Theme(
+    color_scheme_seed=VERDE,
+    use_material3=True,
+    navigation_bar_theme=ft.NavigationBarTheme(
+        height=76,
+        label_text_style={
+            ft.ControlState.DEFAULT: ft.TextStyle(size=10),
+            ft.ControlState.SELECTED: ft.TextStyle(
+                size=10,
+                weight=ft.FontWeight.BOLD,
+            ),
+        },
+        label_padding=ft.Padding.symmetric(vertical=0),
+    ),
+)
 
     if not page.platform.is_mobile():
         page.window.width = 410

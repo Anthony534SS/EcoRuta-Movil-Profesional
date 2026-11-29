@@ -5,16 +5,17 @@ import base64
 import binascii
 import os
 import re
-import uuid
+import secrets
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from mysql.connector import Error, IntegrityError
+from fastapi.staticfiles import StaticFiles
 
 from conexion import obtener_conexion, probar_conexion
 from seguridad import (
@@ -26,10 +27,15 @@ from seguridad import (
 )
 
 APP_ROOT = Path(__file__).resolve().parent
-MEDIA_DIR = Path(os.getenv("MEDIA_DIR", str(APP_ROOT / "uploads"))).resolve()
-PUBLIC_API_URL = os.getenv("PUBLIC_API_URL", "https://ecoruta-api-antonio.onrender.com").strip().rstrip("/")
+IMAGES_DIR = APP_ROOT / "imagenes"
+
+PUBLIC_API_URL = os.getenv(
+    "PUBLIC_API_URL",
+    "https://ecoruta-api-antonio.onrender.com"
+).strip().rstrip("/")
 ESTADOS = ("Pendiente", "En revisión", "En proceso de atención", "Atendido", "Rechazado")
 MAX_IMAGEN_BYTES = 5 * 1024 * 1024
+
 
 app = FastAPI(
     title="EcoRuta API",
@@ -43,7 +49,8 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
-
+if IMAGES_DIR.is_dir():
+    app.mount("/imagenes", StaticFiles(directory=str(IMAGES_DIR)), name="imagenes")
 
 class LoginSchema(BaseModel):
     email: EmailStr
@@ -136,11 +143,56 @@ def _fecha_texto(valor) -> str:
         return valor.isoformat(sep=" ") if isinstance(valor, datetime) else valor.isoformat()
     return str(valor or "")
 
+def _decodificar_imagen(data_url: str) -> tuple[bytes, str]:
+    coincidencia = re.fullmatch(
+        r"data:image/(jpeg|png);base64,([A-Za-z0-9+/=]+)",
+        data_url or ""
+    )
+
+    if not coincidencia:
+        raise HTTPException(
+            status_code=422,
+            detail="Formato de imagen no admitido."
+        )
+
+    formato, contenido_b64 = coincidencia.groups()
+
+    try:
+        contenido = base64.b64decode(contenido_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(
+            status_code=422,
+            detail="La imagen Base64 no es válida."
+        )
+
+    if not contenido or len(contenido) > MAX_IMAGEN_BYTES:
+        raise HTTPException(
+            status_code=422,
+            detail="La fotografía debe pesar como máximo 5 MB."
+        )
+
+    mime_type = "image/jpeg" if formato == "jpeg" else "image/png"
+
+    if formato == "jpeg" and not contenido.startswith(b"\xff\xd8\xff"):
+        raise HTTPException(status_code=422, detail="La imagen JPEG no es válida.")
+
+    if formato == "png" and not contenido.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise HTTPException(status_code=422, detail="La imagen PNG no es válida.")
+
+    return contenido, mime_type
+
 
 def _reporte_publico(fila: dict, request: Request) -> dict:
-    imagen = fila.get("imagen_url")
-    if imagen and str(imagen).startswith("/media/"):
-        imagen = PUBLIC_API_URL + str(imagen)
+    imagen = None
+
+    if fila.get("tiene_imagen"):
+        ruta_imagen = fila.get("imagen_url")
+        if ruta_imagen and str(ruta_imagen).startswith("/imagenes-reportes/"):
+            imagen = PUBLIC_API_URL + str(ruta_imagen)
+
+    if not imagen:
+        imagen = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p7sAAAAASUVORK5CYII="
+
     return {
         "id": int(fila["id_reporte"]),
         "id_reporte": int(fila["id_reporte"]),
@@ -168,7 +220,8 @@ def _reporte_publico(fila: dict, request: Request) -> dict:
 def _consultar_reporte(cursor, reporte_id: int):
     cursor.execute(
         """SELECT r.id_reporte, r.id_usuario, r.id_categoria, r.id_area,
-                  r.imagen_url, r.latitud, r.longitud, r.ubicacion, r.descripcion,
+                  r.imagen_url, (r.imagen_binario IS NOT NULL) AS tiene_imagen,
+                    r.latitud, r.longitud, r.ubicacion, r.descripcion,
                   r.fecha_hora, r.estado, c.nombre AS categoria_nombre,
                   a.nombre AS area_nombre, u.nombre AS usuario_nombre, u.email AS usuario_email
            FROM reportes r
@@ -181,28 +234,7 @@ def _consultar_reporte(cursor, reporte_id: int):
     return cursor.fetchone()
 
 
-def _guardar_imagen(data_url: str) -> tuple[str, Path]:
-    coincidencia = re.fullmatch(r"data:image/(jpeg|png);base64,([A-Za-z0-9+/=]+)", data_url)
-    if not coincidencia:
-        raise HTTPException(status_code=422, detail="Formato de imagen no admitido.")
-    mime, contenido_b64 = coincidencia.groups()
-    try:
-        contenido = base64.b64decode(contenido_b64, validate=True)
-    except (binascii.Error, ValueError):
-        raise HTTPException(status_code=422, detail="La imagen Base64 no es válida.")
-    extension = "jpg" if mime == "jpeg" else "png"
-    nombre = f"{uuid.uuid4().hex}.{extension}"
-    try:
-        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-        destino = MEDIA_DIR / nombre
-        with destino.open("xb") as archivo:
-            archivo.write(contenido)
-    except OSError:
-        raise HTTPException(
-            status_code=503,
-            detail="No está disponible el almacenamiento de fotografías. Configura un Persistent Disk de Render y MEDIA_DIR=/var/data/ecoruta/uploads.",
-        )
-    return f"/media/{nombre}", destino
+
 
 
 @app.get("/")
@@ -407,7 +439,8 @@ def listar_reportes(
     try:
         conexion, cursor = _abrir_cursor()
         sql = """SELECT r.id_reporte, r.id_usuario, r.id_categoria, r.id_area,
-                        r.imagen_url, r.latitud, r.longitud, r.ubicacion, r.descripcion,
+                        r.imagen_url, (r.imagen_binario IS NOT NULL) AS tiene_imagen,
+                        r.latitud, r.longitud, r.ubicacion, r.descripcion,
                         r.fecha_hora, r.estado, c.nombre AS categoria_nombre,
                         a.nombre AS area_nombre, u.nombre AS usuario_nombre, u.email AS usuario_email
                  FROM reportes r
@@ -439,7 +472,8 @@ def listar_mis_reportes(
         conexion, cursor = _abrir_cursor()
         cursor.execute(
             """SELECT r.id_reporte, r.id_usuario, r.id_categoria, r.id_area,
-                      r.imagen_url, r.latitud, r.longitud, r.ubicacion, r.descripcion,
+                      r.imagen_url, (r.imagen_binario IS NOT NULL) AS tiene_imagen,
+                        r.latitud, r.longitud, r.ubicacion, r.descripcion,
                       r.fecha_hora, r.estado, c.nombre AS categoria_nombre,
                       a.nombre AS area_nombre, u.nombre AS usuario_nombre,
                       u.email AS usuario_email
@@ -475,41 +509,76 @@ def obtener_reporte(reporte_id: int, request: Request, auth=Depends(usuario_actu
 @app.post("/reportes", status_code=201)
 def crear_reporte(data: ReporteSchema, request: Request, auth=Depends(usuario_actual)):
     conexion = cursor = None
-    ruta_archivo = None
+
     try:
         conexion, cursor = _abrir_cursor(dictionary=False)
-        cursor.execute("SELECT id_categoria FROM categorias_residuos WHERE id_categoria = %s AND activo = TRUE", (data.categoria_id,))
+
+        cursor.execute(
+            "SELECT id_categoria FROM categorias_residuos WHERE id_categoria = %s AND activo = TRUE",
+            (data.categoria_id,)
+        )
+
         if not cursor.fetchone():
-            raise HTTPException(status_code=422, detail="Selecciona una categoría existente y activa.")
-        imagen_url, ruta_archivo = _guardar_imagen(data.imagen)
+            raise HTTPException(
+                status_code=422,
+                detail="Selecciona una categoría existente y activa."
+            )
+
+        contenido_imagen, mime_type = _decodificar_imagen(data.imagen)
+
+        token_imagen = secrets.token_urlsafe(32)
+        imagen_url = f"/imagenes-reportes/{token_imagen}"
+
         cursor.execute(
             """INSERT INTO reportes
-               (id_usuario, id_categoria, id_area, imagen_url, latitud, longitud, ubicacion, descripcion, estado)
-               VALUES (%s, %s, NULL, %s, %s, %s, %s, %s, 'Pendiente')""",
-            (auth["id"], data.categoria_id, imagen_url, data.latitud, data.longitud,
-             (data.ubicacion_referencia or "").strip() or None, data.descripcion.strip()),
+               (id_usuario, id_categoria, id_area, imagen_url,
+                imagen_binario, imagen_mime, latitud, longitud,
+                ubicacion, descripcion, estado)
+               VALUES (%s, %s, NULL, %s, %s, %s, %s, %s, %s, %s, 'Pendiente')""",
+            (
+                auth["id"],
+                data.categoria_id,
+                imagen_url,
+                contenido_imagen,
+                mime_type,
+                data.latitud,
+                data.longitud,
+                (data.ubicacion_referencia or "").strip() or None,
+                data.descripcion.strip()
+            )
         )
-        reporte_id = cursor.lastrowid
+
+        reporte_id = int(cursor.lastrowid)
+
         cursor.execute(
             """INSERT INTO seguimiento_reportes
                (id_reporte, id_usuario, estado_anterior, estado_nuevo, observaciones)
                VALUES (%s, %s, NULL, 'Pendiente', %s)""",
-            (reporte_id, auth["id"], "Reporte recibido por EcoRuta."),
+            (reporte_id, auth["id"], "Reporte recibido por EcoRuta.")
         )
+
         conexion.commit()
-        return {"id": reporte_id, "id_reporte": reporte_id, "mensaje": "Reporte creado correctamente."}
+
+        return {
+            "id": reporte_id,
+            "id_reporte": reporte_id,
+            "mensaje": "Reporte creado correctamente."
+        }
+
     except HTTPException:
         if conexion:
             conexion.rollback()
-        if ruta_archivo and ruta_archivo.exists():
-            ruta_archivo.unlink(missing_ok=True)
         raise
+
     except Error:
         if conexion:
             conexion.rollback()
-        if ruta_archivo and ruta_archivo.exists():
-            ruta_archivo.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail="No se pudo guardar el reporte en MySQL.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo guardar el reporte o su fotografía en MySQL. Verifica las columnas imagen_binario e imagen_mime."
+        )
+
     finally:
         if conexion:
             _cerrar(conexion, cursor)
@@ -518,23 +587,17 @@ def crear_reporte(data: ReporteSchema, request: Request, auth=Depends(usuario_ac
 @app.delete("/reportes/{reporte_id:int}")
 def eliminar_reporte(reporte_id: int, auth=Depends(usuario_actual)):
     conexion = cursor = None
-    archivo = None
     try:
         conexion, cursor = _abrir_cursor(dictionary=False)
-        cursor.execute("SELECT id_usuario, imagen_url FROM reportes WHERE id_reporte = %s", (reporte_id,))
+        cursor.execute("SELECT id_usuario FROM reportes WHERE id_reporte = %s", (reporte_id,))
         fila = cursor.fetchone()
         if not fila:
             raise HTTPException(status_code=404, detail="Reporte no encontrado.")
-        propietario_id, imagen_url = fila
+        propietario_id = fila[0]
         if auth["rol"] != "admin" and int(propietario_id) != auth["id"]:
             raise HTTPException(status_code=403, detail="Solo puedes eliminar tus propios reportes.")
         cursor.execute("DELETE FROM reportes WHERE id_reporte = %s", (reporte_id,))
         conexion.commit()
-        if imagen_url and str(imagen_url).startswith("/media/"):
-            nombre = str(imagen_url).rsplit("/", 1)[-1]
-            archivo = MEDIA_DIR / nombre
-        if archivo and archivo.is_file() and archivo.parent == MEDIA_DIR:
-            archivo.unlink(missing_ok=True)
         return {"ok": True, "mensaje": "Reporte eliminado correctamente."}
     except HTTPException:
         if conexion:
@@ -1133,15 +1196,45 @@ def marcar_notificacion(notificacion_id: int, auth=Depends(usuario_actual)):
     finally:
         if conexion:
             _cerrar(conexion, cursor)
-
-
-@app.get("/media/{nombre_archivo}")
-def obtener_media(nombre_archivo: str):
-    if not re.fullmatch(r"[a-f0-9]{32}\.(jpg|png)", nombre_archivo):
+            
+@app.get("/imagenes-reportes/{token}")
+def obtener_imagen_reporte(token: str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", token or ""):
         raise HTTPException(status_code=404, detail="Imagen no encontrada.")
-    archivo = (MEDIA_DIR / nombre_archivo).resolve()
-    if archivo.parent != MEDIA_DIR or not archivo.is_file():
-        raise HTTPException(status_code=404, detail="Imagen no encontrada.")
-    media_type = "image/jpeg" if archivo.suffix == ".jpg" else "image/png"
-    return FileResponse(archivo, media_type=media_type, headers={"Cache-Control": "public, max-age=86400"})
+
+    conexion = cursor = None
+
+    try:
+        conexion, cursor = _abrir_cursor(dictionary=False)
+
+        cursor.execute(
+            """SELECT imagen_mime, imagen_binario
+               FROM reportes
+               WHERE imagen_url = %s
+               LIMIT 1""",
+            (f"/imagenes-reportes/{token}",),
+        )
+
+        fila = cursor.fetchone()
+
+        if not fila:
+            raise HTTPException(status_code=404, detail="Imagen no encontrada.")
+
+        mime_type, contenido = fila
+
+        if mime_type not in ("image/jpeg", "image/png"):
+            raise HTTPException(status_code=415, detail="Tipo de imagen no admitido.")
+
+        return Response(
+            content=contenido,
+            media_type=mime_type,
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    finally:
+        if conexion:
+            _cerrar(conexion, cursor)
 

@@ -428,4 +428,3 @@ def _set_error(mensaje):
     global _ULTIMO_ERROR_API
     _ULTIMO_ERROR_API = str(mensaje)
 
-
