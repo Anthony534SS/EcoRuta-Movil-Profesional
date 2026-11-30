@@ -984,21 +984,34 @@ def asignar_area(reporte_id: int, data: AsignacionSchema, auth=Depends(exigir_ad
 @app.get("/mensajes")
 def listar_mensajes(auth=Depends(usuario_actual), limite: int = Query(100, ge=1, le=300)):
     conexion = cursor = None
+
     try:
         conexion, cursor = _abrir_cursor()
+
         cursor.execute(
-            """SELECT m.id_mensaje AS id, m.id_usuario AS usuario_id,
-                      m.id_reporte AS reporte_id, m.contenido, m.fecha_hora,
+            """SELECT
+                      m.id_mensaje AS id,
+                      m.id_usuario AS usuario_id,
+                      m.id_reporte AS reporte_id,
+                      m.contenido,
+                      m.fecha_hora,
                       u.nombre AS usuario_nombre
-               FROM mensajes m JOIN usuarios u ON u.id_usuario = m.id_usuario
-               ORDER BY m.fecha_hora DESC, m.id_mensaje DESC LIMIT %s""",
-            (limite,),
+               FROM mensajes m
+               JOIN usuarios u ON u.id_usuario = m.id_usuario
+               WHERE m.id_usuario = %s
+               ORDER BY m.fecha_hora DESC, m.id_mensaje DESC
+               LIMIT %s""",
+            (auth["id"], limite),
         )
+
         filas = cursor.fetchall()
         filas.reverse()
+
         for fila in filas:
             fila["fecha_hora"] = _fecha_texto(fila.get("fecha_hora"))
+
         return filas
+
     finally:
         if conexion:
             _cerrar(conexion, cursor)

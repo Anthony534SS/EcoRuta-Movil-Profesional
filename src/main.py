@@ -64,15 +64,18 @@ def texto_coordenadas(reporte):
 
 
 def url_mapa_reporte(reporte):
-    latitud = reporte.get("latitud")
-    longitud = reporte.get("longitud")
+    try:
+        latitud = float(reporte.get("latitud"))
+        longitud = float(reporte.get("longitud"))
+    except (TypeError, ValueError):
+        return "https://www.google.com/maps"
 
-    if latitud is None or longitud is None:
+    if not (-90 <= latitud <= 90 and -180 <= longitud <= 180):
         return "https://www.google.com/maps"
 
     return (
         "https://www.google.com/maps/search/?api=1&query="
-        f"{latitud},{longitud}"
+        f"{latitud:.6f}%2C{longitud:.6f}"
     )
 
 
@@ -816,6 +819,7 @@ def main(page: ft.Page):
 
         latitud = ft.TextField(
             label="Latitud",
+            label_style=ft.TextStyle(size=14),
             prefix_icon=ft.Icons.MY_LOCATION,
             keyboard_type=ft.KeyboardType.NUMBER,
             expand=True,
@@ -823,6 +827,7 @@ def main(page: ft.Page):
 
         longitud = ft.TextField(
             label="Longitud",
+            label_style=ft.TextStyle(size=14),
             prefix_icon=ft.Icons.LOCATION_ON_OUTLINED,
             keyboard_type=ft.KeyboardType.NUMBER,
             expand=True,
@@ -1614,7 +1619,7 @@ def main(page: ft.Page):
                         content="Mapa",
                         icon=ft.Icons.MAP_OUTLINED,
                         expand=True,
-                        on_click=lambda e, url=url_mapa: page.launch_url(url),
+                        action=ft.OpenUrl(url_mapa),
                     ),
                     ft.Button(
                         content="Compartir",
