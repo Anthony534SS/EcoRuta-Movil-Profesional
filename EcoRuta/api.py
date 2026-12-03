@@ -8,8 +8,10 @@ import hmac
 import os
 import re
 import secrets
-import smtplib
-from email.message import EmailMessage
+import json
+import urllib.error
+import urllib.request
+from urllib.parse import urljoin
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -282,48 +284,115 @@ def _crear_tabla_verificaciones(cursor):
 
 
 def _enviar_correo_verificacion(destinatario: str, codigo: str):
-    host = os.getenv("BREVO_SMTP_HOST", "smtp-relay.brevo.com")
-    puerto = int(os.getenv("BREVO_SMTP_PORT", "587"))
-    usuario_smtp = os.getenv("BREVO_SMTP_USER", "").strip()
-    clave_smtp = "".join(os.getenv("BREVO_SMTP_KEY", "").split())
-    remitente = os.getenv("BREVO_FROM_EMAIL", "").strip()
-    nombre_remitente = os.getenv("BREVO_FROM_NAME", "EcoRuta").strip()
+    url = os.getenv("GOOGLE_APPS_SCRIPT_URL", "").strip()
+    secreto = os.getenv("GOOGLE_APPS_SCRIPT_SECRET", "").strip()
 
-    if not all((usuario_smtp, clave_smtp, remitente)):
-        faltantes = []
+    faltantes = []
 
-        if not usuario_smtp:
-            faltantes.append("BREVO_SMTP_USER")
+    if not url:
+        faltantes.append("GOOGLE_APPS_SCRIPT_URL")
 
-        if not clave_smtp:
-            faltantes.append("BREVO_SMTP_KEY")
+    if not secreto:
+        faltantes.append("GOOGLE_APPS_SCRIPT_SECRET")
 
-        if not remitente:
-            faltantes.append("BREVO_FROM_EMAIL")
-
+    if faltantes:
         raise RuntimeError(
-            "Faltan variables SMTP en Render: "
-            + ", ".join(faltantes)
+            "Faltan variables en Render: " + ", ".join(faltantes)
         )
 
-    mensaje = EmailMessage()
-    mensaje["Subject"] = "Código de verificación de EcoRuta"
-    mensaje["From"] = f"{nombre_remitente} <{remitente}>"
-    mensaje["To"] = destinatario
-    mensaje.set_content(
-        f"""Hola:
+    datos = {
+        "secret": secreto,
+        "to": destinatario,
+        "code": codigo,
+    }
 
-Tu código de verificación para crear una cuenta en EcoRuta es: {codigo}
+    contenido = json.dumps(datos).encode("utf-8")
 
-Este código vence en 10 minutos. Si no solicitaste este código, puedes ignorar este mensaje.
-
-Equipo EcoRuta"""
+    solicitud = urllib.request.Request(
+        url,
+        data=contenido,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
     )
 
-    with smtplib.SMTP(host, puerto, timeout=20) as servidor:
-        servidor.starttls()
-        servidor.login(usuario_smtp, clave_smtp)
-        servidor.send_message(mensaje)
+    # Google Apps Script devuelve una redirección después de
+    # procesar ContentService. Evitamos reenviar el POST
+    # automáticamente y consultamos la respuesta mediante GET.
+    class NoSeguirRedireccion(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(NoSeguirRedireccion())
+
+    try:
+        try:
+            with opener.open(solicitud, timeout=30) as respuesta:
+                texto = respuesta.read().decode(
+                    "utf-8", errors="replace"
+                )
+
+        except urllib.error.HTTPError as error:
+            if error.code not in (301, 302, 303, 307, 308):
+                detalle = error.read().decode(
+                    "utf-8", errors="replace"
+                )
+                raise RuntimeError(
+                    f"Google Apps Script respondió HTTP {error.code}: "
+                    f"{detalle[:200]}"
+                )
+
+            ubicacion = error.headers.get("Location")
+
+            if not ubicacion:
+                raise RuntimeError(
+                    "Google Apps Script no proporcionó la dirección de respuesta."
+                )
+
+            url_respuesta = urljoin(url, ubicacion)
+
+            solicitud_respuesta = urllib.request.Request(
+                url_respuesta,
+                headers={"Accept": "application/json"},
+                method="GET",
+            )
+
+            with urllib.request.urlopen(
+                solicitud_respuesta, timeout=30
+            ) as respuesta:
+                texto = respuesta.read().decode(
+                    "utf-8", errors="replace"
+                )
+
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(
+            f"Error HTTP al consultar la respuesta de Google: {error.code}"
+        )
+
+    except urllib.error.URLError as error:
+        raise RuntimeError(
+            "No se pudo conectar con Google Apps Script: "
+            + str(error.reason)
+        )
+
+    try:
+        resultado = json.loads(texto)
+    except json.JSONDecodeError:
+        raise RuntimeError(
+            "Google Apps Script devolvió una respuesta que no es JSON."
+        )
+
+    if not isinstance(resultado, dict) or resultado.get("ok") is not True:
+        mensaje = (
+            resultado.get("error", "Google no confirmó el envío.")
+            if isinstance(resultado, dict)
+            else "Respuesta no válida del servicio de correo."
+        )
+        raise RuntimeError(str(mensaje))
+
+    return True
 
 
 def _hash_codigo(codigo: str) -> str:
