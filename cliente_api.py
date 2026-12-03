@@ -223,6 +223,25 @@ def registrar_usuario(nombre, email, contrasena):
     return codigo in (200, 201), _detalle(datos, "No se pudo registrar la cuenta.")
 
 
+def solicitar_codigo_verificacion(email):
+    codigo, datos = _peticion_http(
+        "/auth/solicitar-codigo", "POST",
+        {"email": str(email or "").strip().lower()},
+    )
+    return codigo == 200, _detalle(datos, "No se pudo enviar el código de verificación.")
+
+
+def verificar_codigo_verificacion(email, codigo_verificacion):
+    codigo, datos = _peticion_http(
+        "/auth/verificar-codigo", "POST",
+        {
+            "email": str(email or "").strip().lower(),
+            "codigo": str(codigo_verificacion or "").strip(),
+        },
+    )
+    return codigo == 200, _detalle(datos, "No se pudo verificar el código.")
+
+
 def actualizar_perfil(usuario_id, nombre, email, nueva_contrasena=""):
     payload = {
         "nombre": nombre,
