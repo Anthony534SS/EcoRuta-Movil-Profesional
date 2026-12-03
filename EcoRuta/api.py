@@ -1488,4 +1488,3 @@ def obtener_imagen_reporte(token: str):
         if conexion:
             _cerrar(conexion, cursor)
 
-
