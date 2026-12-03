@@ -290,21 +290,21 @@ def _enviar_correo_verificacion(destinatario: str, codigo: str):
     nombre_remitente = os.getenv("BREVO_FROM_NAME", "EcoRuta").strip()
 
     if not all((usuario_smtp, clave_smtp, remitente)):
-    faltantes = []
+        faltantes = []
 
-    if not usuario_smtp:
-        faltantes.append("BREVO_SMTP_USER")
+        if not usuario_smtp:
+            faltantes.append("BREVO_SMTP_USER")
 
-    if not clave_smtp:
-        faltantes.append("BREVO_SMTP_KEY")
+        if not clave_smtp:
+            faltantes.append("BREVO_SMTP_KEY")
 
-    if not remitente:
-        faltantes.append("BREVO_FROM_EMAIL")
+        if not remitente:
+            faltantes.append("BREVO_FROM_EMAIL")
 
-    raise RuntimeError(
-        "Faltan variables SMTP en Render: "
-        + ", ".join(faltantes)
-    )
+        raise RuntimeError(
+            "Faltan variables SMTP en Render: "
+            + ", ".join(faltantes)
+        )
 
     mensaje = EmailMessage()
     mensaje["Subject"] = "Código de verificación de EcoRuta"
