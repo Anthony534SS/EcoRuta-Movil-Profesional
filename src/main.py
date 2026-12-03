@@ -13,6 +13,8 @@ from cliente_api import (
     iniciar_sesion,
     iniciar_sesion_admin,
     registrar_usuario,
+    solicitar_codigo_verificacion,
+    verificar_codigo_verificacion,
     actualizar_perfil,
     obtener_usuarios,
     crear_reporte,
@@ -534,12 +536,75 @@ def main(page: ft.Page):
             keyboard_type=ft.KeyboardType.EMAIL,
         )
 
+        codigo = ft.TextField(
+            label="Código de verificación",
+            prefix_icon=ft.Icons.VERIFIED_USER_OUTLINED,
+            keyboard_type=ft.KeyboardType.NUMBER,
+            max_length=6,
+            disabled=True,
+        )
+
+        estado_correo = ft.Text(
+            "Verifica tu correo para poder crear la cuenta.",
+            size=12,
+            color=TEXTO_SECUNDARIO,
+        )
+
+        correo_verificado = {"email": None}
+
         mensaje_contrasena = ft.Text(
             "Tu contraseña debe tener mínimo 8 caracteres.",
             size=12,
             color=ROJO,
             visible=False,
         )
+
+        def reiniciar_verificacion(e=None):
+            correo_verificado["email"] = None
+            codigo.value = ""
+            codigo.disabled = True
+            estado_correo.value = "El correo cambió. Solicita un nuevo código."
+            estado_correo.color = TEXTO_SECUNDARIO
+            boton_registrar.disabled = True
+            page.update()
+
+        email.on_change = reiniciar_verificacion
+
+        def enviar_codigo(e):
+            direccion = (email.value or "").strip().lower()
+
+            if not direccion:
+                snackbar("Escribe tu correo electrónico.", error=True)
+                return
+
+            correcto, texto = solicitar_codigo_verificacion(direccion)
+            estado_correo.value = texto
+            estado_correo.color = VERDE_OSCURO if correcto else ROJO
+
+            if correcto:
+                codigo.disabled = False
+
+            page.update()
+            snackbar(texto, error=not correcto)
+
+        def comprobar_codigo(e):
+            direccion = (email.value or "").strip().lower()
+            valor_codigo = (codigo.value or "").strip()
+
+            if not direccion or len(valor_codigo) != 6:
+                snackbar("Escribe el correo y el código de 6 dígitos.", error=True)
+                return
+
+            correcto, texto = verificar_codigo_verificacion(direccion, valor_codigo)
+            estado_correo.value = texto
+            estado_correo.color = VERDE_OSCURO if correcto else ROJO
+
+            if correcto:
+                correo_verificado["email"] = direccion
+                boton_registrar.disabled = False
+
+            page.update()
+            snackbar(texto, error=not correcto)
 
         def revisar_contrasena(e=None):
             password = contrasena.value or ""
@@ -556,6 +621,11 @@ def main(page: ft.Page):
 
         def registrar(e):
             password = contrasena.value or ""
+            direccion = (email.value or "").strip().lower()
+
+            if correo_verificado["email"] != direccion:
+                snackbar("Primero verifica tu correo electrónico.", error=True)
+                return
 
             if len(password) < 8:
                 mensaje_contrasena.visible = True
@@ -567,7 +637,7 @@ def main(page: ft.Page):
 
             correcto, texto = registrar_usuario(
                 nombre.value or "",
-                email.value or "",
+                direccion,
                 password,
             )
 
@@ -576,28 +646,43 @@ def main(page: ft.Page):
             if correcto:
                 pantalla_login()
 
+        boton_registrar = ft.Button(
+            content="Crear mi cuenta",
+            icon=ft.Icons.PERSON_ADD_ALT_1,
+            bgcolor=VERDE,
+            color=BLANCO,
+            height=50,
+            disabled=True,
+            on_click=registrar,
+        )
+
         page.add(
             contenedor_pantalla(
                 [
                     titulo_seccion(
                         "Únete a EcoRuta",
-                        "Crea tu cuenta para registrar y compartir reportes.",
+                        "Crea tu cuenta y verifica tu correo electrónico.",
                     ),
                     tarjeta(
                         ft.Column(
                             controls=[
                                 nombre,
                                 email,
+                                ft.OutlinedButton(
+                                    content="Enviar código de verificación",
+                                    icon=ft.Icons.EMAIL_OUTLINED,
+                                    on_click=enviar_codigo,
+                                ),
+                                codigo,
+                                ft.OutlinedButton(
+                                    content="Verificar código",
+                                    icon=ft.Icons.CHECK_CIRCLE_OUTLINE,
+                                    on_click=comprobar_codigo,
+                                ),
+                                estado_correo,
                                 contrasena,
                                 mensaje_contrasena,
-                                ft.Button(
-                                    content="Crear mi cuenta",
-                                    icon=ft.Icons.PERSON_ADD_ALT_1,
-                                    bgcolor=VERDE,
-                                    color=BLANCO,
-                                    height=50,
-                                    on_click=registrar,
-                                ),
+                                boton_registrar,
                             ],
                             spacing=14,
                         ),

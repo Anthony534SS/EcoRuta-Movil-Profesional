@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import os
 import re
 import secrets
-from datetime import date, datetime
+import smtplib
+from email.message import EmailMessage
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -61,6 +65,15 @@ class RegistroSchema(BaseModel):
     nombre: str = Field(min_length=2, max_length=120)
     email: EmailStr
     contrasena: str = Field(min_length=8, max_length=128)
+
+
+class CorreoVerificacionSchema(BaseModel):
+    email: EmailStr
+
+
+class CodigoVerificacionSchema(BaseModel):
+    email: EmailStr
+    codigo: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
 
 
 class PerfilSchema(BaseModel):
@@ -255,21 +268,231 @@ def health():
         )
 
 
+def _crear_tabla_verificaciones(cursor):
+    cursor.execute(
+        """CREATE TABLE IF NOT EXISTS email_verificaciones (
+            email VARCHAR(255) NOT NULL PRIMARY KEY,
+            codigo_hash CHAR(64) NOT NULL,
+            expira_en DATETIME NOT NULL,
+            intentos INT NOT NULL DEFAULT 0,
+            ultimo_envio DATETIME NOT NULL,
+            verificado_hasta DATETIME NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"""
+    )
+
+
+def _enviar_correo_verificacion(destinatario: str, codigo: str):
+    host = os.getenv("BREVO_SMTP_HOST", "smtp-relay.brevo.com")
+    puerto = int(os.getenv("BREVO_SMTP_PORT", "587"))
+    usuario_smtp = os.getenv("BREVO_SMTP_USER", "").strip()
+    clave_smtp = "".join(os.getenv("BREVO_SMTP_KEY", "").split())
+    remitente = os.getenv("BREVO_FROM_EMAIL", "").strip()
+    nombre_remitente = os.getenv("BREVO_FROM_NAME", "EcoRuta").strip()
+
+    if not all((usuario_smtp, clave_smtp, remitente)):
+        raise RuntimeError("Falta configurar el servicio de correo SMTP en Render.")
+
+    mensaje = EmailMessage()
+    mensaje["Subject"] = "Código de verificación de EcoRuta"
+    mensaje["From"] = f"{nombre_remitente} <{remitente}>"
+    mensaje["To"] = destinatario
+    mensaje.set_content(
+        f"""Hola:
+
+Tu código de verificación para crear una cuenta en EcoRuta es: {codigo}
+
+Este código vence en 10 minutos. Si no solicitaste este código, puedes ignorar este mensaje.
+
+Equipo EcoRuta"""
+    )
+
+    with smtplib.SMTP(host, puerto, timeout=20) as servidor:
+        servidor.starttls()
+        servidor.login(usuario_smtp, clave_smtp)
+        servidor.send_message(mensaje)
+
+
+def _hash_codigo(codigo: str) -> str:
+    return hashlib.sha256(codigo.encode("utf-8")).hexdigest()
+
+
+@app.post("/auth/solicitar-codigo")
+def solicitar_codigo_verificacion(data: CorreoVerificacionSchema):
+    conexion = cursor = None
+    correo = str(data.email).strip().lower()
+    ahora = datetime.utcnow()
+    codigo = f"{secrets.randbelow(1000000):06d}"
+
+    try:
+        conexion, cursor = _abrir_cursor()
+        _crear_tabla_verificaciones(cursor)
+
+        cursor.execute("SELECT id_usuario FROM usuarios WHERE email = %s", (correo,))
+        if cursor.fetchone():
+            raise HTTPException(status_code=409, detail="El correo ya está registrado.")
+
+        cursor.execute(
+            "SELECT ultimo_envio FROM email_verificaciones WHERE email = %s",
+            (correo,),
+        )
+        anterior = cursor.fetchone()
+
+        if anterior and anterior.get("ultimo_envio"):
+            transcurrido = (ahora - anterior["ultimo_envio"]).total_seconds()
+            if transcurrido < 60:
+                espera = max(1, 60 - int(transcurrido))
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Espera {espera} segundos antes de solicitar otro código.",
+                )
+
+        cursor.execute(
+            """INSERT INTO email_verificaciones
+               (email, codigo_hash, expira_en, intentos, ultimo_envio, verificado_hasta)
+               VALUES (%s, %s, %s, 0, %s, NULL)
+               ON DUPLICATE KEY UPDATE
+                   codigo_hash = VALUES(codigo_hash),
+                   expira_en = VALUES(expira_en),
+                   intentos = 0,
+                   ultimo_envio = VALUES(ultimo_envio),
+                   verificado_hasta = NULL""",
+            (correo, _hash_codigo(codigo), ahora + timedelta(minutes=10), ahora),
+        )
+        conexion.commit()
+
+        try:
+            _enviar_correo_verificacion(correo, codigo)
+
+        except Exception as error:
+
+            print(
+                "ERROR SMTP ECORUTA:",
+                type(error).__name__,
+                str(error),
+                flush=True
+            )
+
+            cursor.execute(
+                "DELETE FROM email_verificaciones WHERE email = %s",
+                (correo,)
+            )
+            conexion.commit()
+
+            raise HTTPException(
+                status_code=503,
+                detail="No se pudo enviar el correo. Revisa los registros del servidor para identificar el problema.",
+            )
+
+        return {"ok": True, "mensaje": "Te enviamos un código de 6 dígitos. Revisa tu bandeja de entrada y spam."}
+
+    except HTTPException:
+        if conexion:
+            conexion.rollback()
+        raise
+    except Error:
+        if conexion:
+            conexion.rollback()
+        raise HTTPException(status_code=500, detail="No se pudo preparar la verificación en MySQL.")
+    finally:
+        if conexion:
+            _cerrar(conexion, cursor)
+
+
+@app.post("/auth/verificar-codigo")
+def verificar_codigo_verificacion(data: CodigoVerificacionSchema):
+    conexion = cursor = None
+    correo = str(data.email).strip().lower()
+    ahora = datetime.utcnow()
+
+    try:
+        conexion, cursor = _abrir_cursor()
+        _crear_tabla_verificaciones(cursor)
+        cursor.execute(
+            """SELECT codigo_hash, expira_en, intentos
+               FROM email_verificaciones WHERE email = %s""",
+            (correo,),
+        )
+        fila = cursor.fetchone()
+
+        if not fila:
+            raise HTTPException(status_code=404, detail="Primero solicita un código de verificación.")
+
+        if int(fila.get("intentos") or 0) >= 5:
+            raise HTTPException(status_code=429, detail="Superaste los intentos permitidos. Solicita un código nuevo.")
+
+        if fila["expira_en"] < ahora:
+            raise HTTPException(status_code=400, detail="El código venció. Solicita uno nuevo.")
+
+        if not hmac.compare_digest(str(fila["codigo_hash"]), _hash_codigo(data.codigo)):
+            cursor.execute(
+                "UPDATE email_verificaciones SET intentos = intentos + 1 WHERE email = %s",
+                (correo,),
+            )
+            conexion.commit()
+            raise HTTPException(status_code=400, detail="El código no es correcto.")
+
+        cursor.execute(
+            """UPDATE email_verificaciones
+               SET verificado_hasta = %s WHERE email = %s""",
+            (ahora + timedelta(minutes=30), correo),
+        )
+        conexion.commit()
+        return {"ok": True, "mensaje": "Correo verificado correctamente. Ya puedes crear tu cuenta."}
+
+    except HTTPException:
+        if conexion and conexion.in_transaction:
+            conexion.rollback()
+        raise
+    except Error:
+        if conexion:
+            conexion.rollback()
+        raise HTTPException(status_code=500, detail="No se pudo verificar el código en MySQL.")
+    finally:
+        if conexion:
+            _cerrar(conexion, cursor)
+
+
 @app.post("/auth/registro", status_code=201)
 def registrar(data: RegistroSchema):
     conexion = cursor = None
+    correo = str(data.email).strip().lower()
+    ahora = datetime.utcnow()
+
     try:
         conexion, cursor = _abrir_cursor()
-        cursor.execute("SELECT id_usuario FROM usuarios WHERE email = %s", (str(data.email).lower(),))
+        _crear_tabla_verificaciones(cursor)
+
+        cursor.execute("SELECT id_usuario FROM usuarios WHERE email = %s", (correo,))
         if cursor.fetchone():
             raise HTTPException(status_code=409, detail="El correo ya está registrado.")
+
+        cursor.execute(
+            """SELECT verificado_hasta FROM email_verificaciones
+               WHERE email = %s""",
+            (correo,),
+        )
+        verificacion = cursor.fetchone()
+
+        if (
+            not verificacion
+            or not verificacion.get("verificado_hasta")
+            or verificacion["verificado_hasta"] < ahora
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Debes verificar tu correo antes de crear la cuenta.",
+            )
+
         cursor.execute(
             """INSERT INTO usuarios (nombre, email, password_hash, rol, activo)
                VALUES (%s, %s, %s, 'usuario', TRUE)""",
-            (data.nombre.strip(), str(data.email).lower(), hash_password(data.contrasena)),
+            (data.nombre.strip(), correo, hash_password(data.contrasena)),
         )
+
+        cursor.execute("DELETE FROM email_verificaciones WHERE email = %s", (correo,))
         conexion.commit()
         return {"ok": True, "mensaje": "Cuenta creada correctamente."}
+
     except HTTPException:
         if conexion:
             conexion.rollback()
